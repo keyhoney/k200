@@ -6,6 +6,21 @@ const Query = z.object({
   contractSymbol: z.string().min(4).max(20).optional(),
 });
 
+interface BarRow {
+  contract_id: number | string;
+  trading_date: string;
+  bar_time: string;
+  open: number | string;
+  high: number | string;
+  low: number | string;
+  close: number | string;
+  volume: number | string;
+}
+
+// PostgREST (Supabase) returns at most 1000 rows per request regardless of
+// `.limit()`. We page through the table with `.range()` until exhausted.
+const PAGE_SIZE = 1000;
+
 export async function GET(req: Request) {
   const url = new URL(req.url);
   const parsed = Query.safeParse({
@@ -16,6 +31,7 @@ export async function GET(req: Request) {
   if (!parsed.success) {
     return Response.json({ error: parsed.error.flatten() }, { status: 400 });
   }
+
   try {
     const { createClient } = await import("@/lib/supabase/server");
     const sb = await createClient();
@@ -24,64 +40,72 @@ export async function GET(req: Request) {
       return Response.json({ error: "unauthorized" }, { status: 401 });
     }
 
-    let query = sb.from("minute_bars").select(
-      "contract_id, trading_date, bar_time, open, high, low, close, volume",
-    );
-
-    // 날짜 필터
-    if (parsed.data.from) {
-      query = query.gte("trading_date", parsed.data.from);
-    }
-    if (parsed.data.to) {
-      query = query.lte("trading_date", parsed.data.to);
-    }
-
-    // 계약 기호 필터
+    let contractId: number | null = null;
     if (parsed.data.contractSymbol) {
-      const { data: contracts } = await sb
+      const { data: contracts, error: contractError } = await sb
         .from("futures_contracts")
         .select("id")
         .eq("symbol", parsed.data.contractSymbol)
         .eq("is_active", true)
         .limit(1);
+      if (contractError) throw contractError;
       const contract = contracts?.[0];
       if (!contract) {
-        return Response.json({ error: `unknown contract symbol: ${parsed.data.contractSymbol}` }, { status: 404 });
+        return Response.json(
+          { error: `unknown contract symbol: ${parsed.data.contractSymbol}` },
+          { status: 404 },
+        );
       }
-      query = query.eq("contract_id", contract.id);
+      contractId = contract.id;
     }
 
-    // Ensure we get all rows (no limit)
-    const { data: rows, error } = await query.order("trading_date", { ascending: true }).order("bar_time", { ascending: true }).limit(100000);
-    if (error) throw error;
+    const allRows: BarRow[] = [];
+    let offset = 0;
 
-    // CSV 생성
-    if (!rows || rows.length === 0) {
-      return Response.json({ csv: "" });
+    for (;;) {
+      let query = sb
+        .from("minute_bars")
+        .select("contract_id, trading_date, bar_time, open, high, low, close, volume");
+
+      if (parsed.data.from) query = query.gte("trading_date", parsed.data.from);
+      if (parsed.data.to) query = query.lte("trading_date", parsed.data.to);
+      if (contractId !== null) query = query.eq("contract_id", contractId);
+
+      const { data, error } = await query
+        .order("trading_date", { ascending: true })
+        .order("bar_time", { ascending: true })
+        .range(offset, offset + PAGE_SIZE - 1);
+      if (error) throw error;
+
+      if (!data || data.length === 0) break;
+      allRows.push(...(data as BarRow[]));
+      if (data.length < PAGE_SIZE) break;
+      offset += PAGE_SIZE;
     }
 
-    // bar_time 형식: "2026-10-12T09:00:00+09:00"
     const csvLines = [
       "trading_date,bar_time,open,high,low,close,volume,contract_id",
     ];
-    for (const r of rows) {
-      const tradingDate = r.trading_date;
-      const barTime = r.bar_time;
-      const [datePart, timePart] = barTime.split("T");
+    for (const r of allRows) {
+      const timePart = String(r.bar_time).split("T")[1];
       const time = timePart?.replace("+09:00", "") ?? "";
       csvLines.push(
-        `${tradingDate},${time},${Number(r.open).toFixed(4)},${Number(r.high).toFixed(4)},${Number(r.low).toFixed(4)},${Number(r.close).toFixed(4)},${r.volume},${r.contract_id}`,
+        `${r.trading_date},${time},${Number(r.open).toFixed(4)},${Number(r.high).toFixed(4)},${Number(r.low).toFixed(4)},${Number(r.close).toFixed(4)},${r.volume},${r.contract_id}`,
       );
     }
-    const csv = csvLines.join("\n");
 
-    return new Response(csv, {
+    const from = parsed.data.from || "all";
+    const to = parsed.data.to || "all";
+    return new Response(csvLines.join("\n"), {
       headers: {
         "Content-Type": "text/csv; charset=utf-8",
-        "Content-Disposition": `attachment; filename="mini_k200_bars_all.csv"`,
+        "Content-Disposition": `attachment; filename="mini_k200_bars_${from}_to_${to}.csv"`,
       },
     });
   } catch (e) {
-    return Response.json({ error: e instanceof Error ? e.message : "export failed" }, { status: 500 });
+    return Response.json(
+      { error: e instanceof Error ? e.message : "export failed" },
+      { status: 500 },
+    );
   }
 }
