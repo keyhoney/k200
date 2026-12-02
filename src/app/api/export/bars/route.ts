@@ -51,7 +51,8 @@ export async function GET(req: Request) {
       query = query.eq("contract_id", contract.id);
     }
 
-    const { data: rows, error } = await query.order("trading_date", { ascending: true }).order("bar_time", { ascending: true });
+    // Ensure we get all rows (no limit)
+    const { data: rows, error } = await query.order("trading_date", { ascending: true }).order("bar_time", { ascending: true }).limit(100000);
     if (error) throw error;
 
     // CSV 생성
@@ -77,7 +78,7 @@ export async function GET(req: Request) {
     return new Response(csv, {
       headers: {
         "Content-Type": "text/csv; charset=utf-8",
-        "Content-Disposition": `attachment; filename="mini_k200_bars_${parsed.data.from || "all"}_to_${parsed.data.to || "all"}.csv"`,
+        "Content-Disposition": `attachment; filename="mini_k200_bars_all.csv"`,
       },
     });
   } catch (e) {
