@@ -14,6 +14,7 @@ from collect import (
     parse_master_text,
     fetch_day_bars,
     normalize_hhmmss,
+    kis_token,
 )
 from krx_holidays import is_krx_holiday
 
@@ -118,6 +119,51 @@ def test_fetch_day_bars_starts_at_csat_close():
 def test_default_session_hours():
     from collect import DEFAULT_CLOSE_HHMMSS, DEFAULT_OPEN_HHMMSS
     assert (DEFAULT_OPEN_HHMMSS, DEFAULT_CLOSE_HHMMSS) == ("084500", "154500")
+
+
+def test_kis_token_retries_connection_timeout(monkeypatch):
+    import requests
+
+    calls = []
+
+    class TokenResponse:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"access_token": "token"}
+
+    def fake_post(*args, **kwargs):
+        calls.append(kwargs["timeout"])
+        if len(calls) == 1:
+            raise requests.exceptions.ConnectTimeout("temporary network timeout")
+        return TokenResponse()
+
+    monkeypatch.setattr("collect.requests.post", fake_post)
+    monkeypatch.setattr(kis_token.retry, "sleep", lambda _: None)
+
+    assert kis_token("app-key", "app-secret") == "token"
+    assert calls == [(10, 30), (10, 30)]
+
+
+def test_kis_token_does_not_retry_authentication_error(monkeypatch):
+    import requests
+
+    calls = 0
+
+    def fake_post(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        response = requests.Response()
+        response.status_code = 401
+        raise requests.exceptions.HTTPError("unauthorized", response=response)
+
+    monkeypatch.setattr("collect.requests.post", fake_post)
+    monkeypatch.setattr(kis_token.retry, "sleep", lambda _: None)
+
+    with pytest.raises(requests.exceptions.HTTPError):
+        kis_token("app-key", "app-secret")
+    assert calls == 1
 
 
 @pytest.mark.parametrize(("raw", "want"), [
