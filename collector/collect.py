@@ -20,7 +20,14 @@ import zipfile
 from datetime import datetime, timedelta, timezone
 
 import requests
-from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
+from tenacity import (
+    before_sleep_log,
+    retry,
+    retry_if_exception,
+    stop_after_attempt,
+    wait_exponential,
+    retry_if_exception_type,
+)
 
 from krx_holidays import is_krx_holiday
 
@@ -75,12 +82,28 @@ def hhmmss_label(value: str) -> str:
 
 
 # ---------------- KIS auth ----------------
+def _is_retryable_token_error(exc: BaseException) -> bool:
+    if isinstance(exc, (requests.exceptions.ConnectionError, requests.exceptions.Timeout)):
+        return True
+    if isinstance(exc, requests.exceptions.HTTPError):
+        response = exc.response
+        return response is not None and (response.status_code == 429 or response.status_code >= 500)
+    return False
+
+
+@retry(
+    stop=stop_after_attempt(4),
+    wait=wait_exponential(multiplier=1, min=2, max=15),
+    retry=retry_if_exception(_is_retryable_token_error),
+    before_sleep=before_sleep_log(LOG, logging.WARNING),
+    reraise=True,
+)
 def kis_token(app_key: str, app_secret: str) -> str:
     r = requests.post(
         TOKEN_URL,
         json={"grant_type": "client_credentials", "appkey": app_key, "appsecret": app_secret},
         headers={"Content-Type": "application/json"},
-        timeout=20,
+        timeout=(10, 30),
     )
     r.raise_for_status()
     return r.json()["access_token"]
